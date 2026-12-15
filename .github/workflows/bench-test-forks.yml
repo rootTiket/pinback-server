@@ -1,7 +1,7 @@
 name: bench-test-forks
 
 # 개인 포크 전용 측정 워크플로우. 팀 레포에는 올리지 않는다.
-# 같은 러너 종류에서 테스트 단계만 캐시 없이 다시 실행해 maxParallelForks 변경 전후를 비교한다.
+# v2: 러너 1대 안에서 base/forks1 을 ABBA 순서로 번갈아 실행해 러너 차이를 상쇄한다.
 on:
   push:
     branches: [ bench/test-forks ]
@@ -12,8 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [ base, forks1 ]
-        rep: [ 1, 2, 3, 4, 5 ]
+        rep: [ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 ]
     services:
       redis:
         image: redis:7
@@ -27,12 +26,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.variant == 'base' && 'fab4991a1d550aeb5949e8a79a5b79738a514a2a' || 'c585f3991a57a8ab7b908a1750bf074092ca9e2f' }}
+          ref: fab4991a1d550aeb5949e8a79a5b79738a514a2a
+          path: base
+      - uses: actions/checkout@v4
+        with:
+          ref: c585f3991a57a8ab7b908a1750bf074092ca9e2f
+          path: forks1
       - uses: actions/setup-java@v4
         with:
           java-version: '21'
           distribution: 'temurin'
-      - name: Dependency cache (fixed key, same for both variants)
+      - name: Dependency cache (fixed key)
         uses: actions/cache@v4
         with:
           path: |
@@ -43,22 +47,32 @@ jobs:
         run: |
           echo "nproc=$(nproc)"
           lscpu | grep -E 'Model name|^CPU\(s\)'
-          free -m | head -2
-          grep -n 'maxParallelForks' build.gradle
-      - name: Warm-up (dependencies + compile, not timed)
-        run: ./gradlew testClasses --no-daemon --parallel --max-workers=4 --no-build-cache
-      - name: Timed test phase (no build cache)
+          grep -n 'maxParallelForks' base/build.gradle forks1/build.gradle
+      - name: Warm-up (not timed)
         run: |
-          start=$(date +%s.%N)
-          ./gradlew test --no-daemon --parallel --max-workers=4 --no-build-cache
-          end=$(date +%s.%N)
-          secs=$(echo "$end - $start" | bc)
-          tests=$(cat */build/test-results/test/TEST-*.xml | grep -o '<testsuite [^>]*tests="[0-9]*"' | grep -o 'tests="[0-9]*"' | grep -o '[0-9]*' | paste -sd+ | bc)
-          fails=$(cat */build/test-results/test/TEST-*.xml | grep -o 'failures="[0-9]*"' | grep -o '[0-9]*' | paste -sd+ | bc)
+          for v in base forks1; do (cd $v && ./gradlew testClasses --no-daemon --parallel --max-workers=4 --no-build-cache -q); done
+      - name: Measure (ABBA)
+        run: |
+          set +e
           cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)
-          echo "RESULT,${{ matrix.variant }},${{ matrix.rep }},${secs},${tests},${fails},$(nproc),${cpu}" | tee result.csv
-          echo "RESULT,${{ matrix.variant }},${{ matrix.rep }},${secs},${tests},${fails},$(nproc),${cpu}" >> "$GITHUB_STEP_SUMMARY"
+          if [ $(( ${{ matrix.rep }} % 2 )) -eq 1 ]; then order="base forks1 forks1 base"; else order="forks1 base base forks1"; fi
+          : > result.csv
+          run() { # metric variant slot cmd...
+            m=$1; v=$2; s=$3; shift 3
+            start=$(date +%s.%N)
+            (cd $v && "$@" > ../log-$m-$v-$s.txt 2>&1); rc=$?
+            end=$(date +%s.%N)
+            secs=$(echo "$end - $start" | bc)
+            tests=$(cat $v/*/build/test-results/test/TEST-*.xml 2>/dev/null | grep -o '<testsuite [^>]*tests="[0-9]*"' | grep -o 'tests="[0-9]*"' | grep -o '[0-9]*' | paste -sd+ - | bc)
+            echo "RESULT,$m,$v,${{ matrix.rep }},$s,$secs,$rc,${tests:-0},$cpu" | tee -a result.csv
+          }
+          s=0; for v in $order; do s=$((s+1)); run T $v $s ./gradlew cleanTest test --no-daemon --parallel --max-workers=4 --no-build-cache; done
+          s=0; for v in $order; do s=$((s+1)); run F $v $s ./gradlew clean build --no-daemon --parallel --max-workers=4 --no-build-cache; done
+          cat result.csv >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: result-${{ matrix.variant }}-${{ matrix.rep }}
-          path: result.csv
+          name: result-${{ matrix.rep }}
+          path: |
+            result.csv
+            log-*.txt
