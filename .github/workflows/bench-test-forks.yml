@@ -1,0 +1,64 @@
+name: bench-test-forks
+
+# 개인 포크 전용 측정 워크플로우. 팀 레포에는 올리지 않는다.
+# 같은 러너 종류에서 테스트 단계만 캐시 없이 다시 실행해 maxParallelForks 변경 전후를 비교한다.
+on:
+  push:
+    branches: [ bench/test-forks ]
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [ base, forks1 ]
+        rep: [ 1, 2, 3, 4, 5 ]
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.variant == 'base' && 'fab4991a1d550aeb5949e8a79a5b79738a514a2a' || 'c585f3991a57a8ab7b908a1750bf074092ca9e2f' }}
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+      - name: Dependency cache (fixed key, same for both variants)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: bench-deps-${{ runner.os }}-v1
+      - name: Runner info
+        run: |
+          echo "nproc=$(nproc)"
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          free -m | head -2
+          grep -n 'maxParallelForks' build.gradle
+      - name: Warm-up (dependencies + compile, not timed)
+        run: ./gradlew testClasses --no-daemon --parallel --max-workers=4 --no-build-cache
+      - name: Timed test phase (no build cache)
+        run: |
+          start=$(date +%s.%N)
+          ./gradlew test --no-daemon --parallel --max-workers=4 --no-build-cache
+          end=$(date +%s.%N)
+          secs=$(echo "$end - $start" | bc)
+          tests=$(cat */build/test-results/test/TEST-*.xml | grep -o '<testsuite [^>]*tests="[0-9]*"' | grep -o 'tests="[0-9]*"' | grep -o '[0-9]*' | paste -sd+ | bc)
+          fails=$(cat */build/test-results/test/TEST-*.xml | grep -o 'failures="[0-9]*"' | grep -o '[0-9]*' | paste -sd+ | bc)
+          cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)
+          echo "RESULT,${{ matrix.variant }},${{ matrix.rep }},${secs},${tests},${fails},$(nproc),${cpu}" | tee result.csv
+          echo "RESULT,${{ matrix.variant }},${{ matrix.rep }},${secs},${tests},${fails},$(nproc),${cpu}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.variant }}-${{ matrix.rep }}
+          path: result.csv
